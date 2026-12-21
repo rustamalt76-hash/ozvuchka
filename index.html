@@ -18,6 +18,7 @@
   .box{max-width:1100px;margin:8px auto;padding:0 10px}
   #pre{max-width:100%;border:1px solid #444;background:#fff}
   #status{color:#9ad}
+  .char{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0}
   #log{white-space:pre-wrap;color:#cfcfcf;max-height:240px;overflow:auto;border-top:1px solid #333;padding-top:6px}
   small{color:#888}
 </style>
@@ -43,11 +44,12 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 19</small>
+  <small style="margin-left:auto">версия 21</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
 <div class="box">
+  <div id="charsBox" style="margin:8px 0"><b>Персонажи</b> <small id="charsHint">— появятся сами, когда в субтитрах встретится «Имя: текст». Фразы без имени читает основной голос.</small><div id="chars"></div></div>
   <div id="status">1) Выбери источник и нажми «Подключить». 2) Мышкой/пальцем обведи полосу субтитров. 3) «Старт».</div>
   <p><small>Что видит распознавание (текст должен быть чёрным на белом — крути «Порог» и «светлый текст»):</small><br><canvas id="pre" width="10" height="10"></canvas></p>
   <textarea id="reportBox" style="display:none;width:100%;height:200px"></textarea>
@@ -187,8 +189,10 @@ const words = s => [...new Set(s.toLowerCase().match(/\p{L}+/gu) || [])];
 function same(a, b) {
   const A = words(a), B = words(b), n = Math.min(A.length, B.length);
   if (A.length >= 2 && A.length <= B.length && A.every(w => B.includes(w))) return true; // новый обрывок «чем вы...» целиком внутри уже прочитанного; полная фраза после обрывка — читается
-  if (n < 3) return sim(A.join(' '), B.join(' ')) > .8; // без знаков: «- Лежать!» = «Лежать!» // короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
-  return A.filter(w => B.includes(w)).length / n >= .6;
+  // совпадение считаем по словам от 3 букв: «у», «нас», «вы» есть почти в каждой фразе и ничего не доказывают
+  const A3 = A.filter(w => w.length >= 3), B3 = B.filter(w => w.length >= 3), n3 = Math.min(A3.length, B3.length);
+  if (n3 < 2 || n < 3) return sim(A.join(' '), B.join(' ')) > .8; // без знаков: «- Лежать!» = «Лежать!»; короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
+  return A3.filter(w => B3.includes(w)).length / n3 >= .6;
 }
 // shortcut: если сначала прочитался кусок фразы, полная версия уже не озвучится (считается повтором); лечится «Чтений: 2» ценой задержки
 let prev = '', stable = 0, recent = [];
@@ -203,28 +207,74 @@ function decide(raw) {
   if (letters(t) < (who ? 2 : 3)) { prev = ''; stable = 0; return 'мало букв'; } // с именем перед фразой и «Но...» — настоящий субтитр
   if (junk(t)) { prev = ''; stable = 0; return 'мусор'; }
   if (caps(t)) { prev = ''; stable = 0; return 'капс'; }
+  if (/\p{Lu}\p{L}+:\s*$/u.test(t)) { prev = ''; stable = 0; return 'мусор (имя в конце)'; } // «…погоду? В та Артур:» — каша на смене субтитров
   if (same(t, prev)) stable++; else { stable = 1; prev = t; spokenHere = ''; }
   const now = Date.now();
   recent = recent.filter(r => now - r.at < 8000); // повтор той же фразы через 8+ с снова читаем (камера даёт пустые кадры, по ним не сбрасываем)
   if (stable > +$('need').value && spokenHere) { // субтитр дописался (вторая строка появилась позже) — дочитываем хвост
     const rest = tail(t, spokenHere);
-    if (!rest || letters(rest) < 3 || !/[.!?…]$/.test(rest)) return 'ждёт ' + stable + '/' + $('need').value; // хвост без точки в конце — мусор или ещё дописывается
-    spokenHere = t; recent.unshift({t: rest, at: now}); say(rest);
+    if (!goodTail(rest)) return 'ждёт ' + stable + '/' + $('need').value; // хвост без точки в конце — мусор или ещё дописывается
+    spokenHere = t; recent.unshift({t: rest, at: now}); say(rest, charOf(who) || hereWho);
     return 'ДОЧИТАНО: ' + rest;
   }
   if (stable !== +$('need').value) return 'ждёт ' + stable + '/' + $('need').value;
   const dup = recent.find(r => same(t, r.t));
-  if (dup) return 'повтор («' + dup.t.slice(0, 30) + '»)';
-  spokenHere = t; recent.unshift({t, at: now}); say(t);
+  if (dup) { // после пустого кадра пришёл тот же субтитр, но дописанный — дочитываем хвост
+    const rest = tail(t, dup.t);
+    if (!goodTail(rest) || recent.some(r => same(rest, r.t))) return 'повтор («' + dup.t.slice(0, 30) + '»)';
+    spokenHere = t; recent.unshift({t: rest, at: now}); say(rest, charOf(who) || hereWho);
+    return 'ДОЧИТАНО: ' + rest;
+  }
+  hereWho = charOf(who); spokenHere = t; recent.unshift({t, at: now}); say(t, hereWho);
   return 'ОЗВУЧЕНО';
 }
-let spokenHere = ''; // что уже озвучено из текущего субтитра
+const goodTail = r => r && letters(r) >= 3 && /[.!?…]$/.test(r); // хвост без точки в конце — мусор или ещё дописывается
+let spokenHere = '', hereWho = ''; // что уже озвучено из текущего субтитра и кем // что уже озвучено из текущего субтитра
 // часть t после уже прочитанного s: «Нужно обустроить здесь лагерь.» минус «Нужно обустроить здесь» = «лагерь.»
 function tail(t, s) {
   const norm = w => (w.toLowerCase().match(/\p{L}+/gu) || []).join('');
   const sw = s.split(' ').map(norm).filter(Boolean), tw = t.split(' ');
   const i = tw.findIndex(w => norm(w) === sw[sw.length - 1]); // ищем последнее прочитанное слово: лишнее/ошибочное в начале («Ну, мы будем») не мешает
   return i < 0 ? '' : tw.slice(i + 1).join(' ');
+}
+
+// ---------- персонажи ----------
+// имя -> {voice: '' = основной голос, pitch}; новым сразу даём разную высоту тона, чтобы различались до настройки
+let chars = store.get('chars', {});
+const PITCHES = [1, 0.8, 1.25, 0.9, 1.15, 0.7, 1.35];
+function charOf(who) {
+  if (!who) return '';
+  // «Пусия» = «Лусия», «Кэп» = «Кэл»: распознавание иногда путает буквы в имени
+  const known = Object.keys(chars).find(n => sim(n.toLowerCase(), who.toLowerCase()) >= .6);
+  if (known) return known;
+  chars[who] = {voice: '', pitch: PITCHES[Object.keys(chars).length % PITCHES.length]};
+  store.set('chars', chars); renderChars();
+  return who;
+}
+function renderChars() {
+  const box = $('chars'), names = Object.keys(chars);
+  box.innerHTML = ''; $('charsHint').style.display = names.length ? 'none' : '';
+  const sorted = [...voices].sort((a, b) => b.lang.startsWith('ru') - a.lang.startsWith('ru'));
+  names.forEach(n => {
+    const c = chars[n], row = document.createElement('div'); row.className = 'char';
+    const name = document.createElement('input'); name.value = n; name.title = 'Можно исправить имя, если оно распозналось с ошибкой';
+    name.style.cssText = 'width:110px;font:inherit;font-weight:600;background:#2b2f37;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 6px';
+    name.onchange = () => { const nn = name.value.trim(); if (!nn || nn === n || chars[nn]) { name.value = n; return; } chars[nn] = c; delete chars[n]; store.set('chars', chars); renderChars(); };
+    const sel = document.createElement('select');
+    sel.add(new Option('основной голос', ''));
+    sorted.forEach(v => sel.add(new Option(v.name + ' (' + v.lang + ')', v.voiceURI)));
+    sel.value = voices.some(v => v.voiceURI === c.voice) ? c.voice : '';
+    sel.onchange = () => { c.voice = sel.value; store.set('chars', chars); };
+    const p = document.createElement('input'); Object.assign(p, {type: 'range', min: 0.5, max: 1.5, step: 0.05, value: c.pitch});
+    const pv = document.createElement('span'); pv.textContent = (+c.pitch).toFixed(2);
+    p.oninput = () => { c.pitch = +p.value; pv.textContent = c.pitch.toFixed(2); store.set('chars', chars); };
+    const test = document.createElement('button'); test.textContent = '🔊'; test.title = 'Проверить голос';
+    test.onclick = () => say('Привет, это ' + n + '.', n);
+    const del = document.createElement('button'); del.textContent = '✕'; del.title = 'Удалить (лишний или ошибочно распознанный)';
+    del.onclick = () => { delete chars[n]; store.set('chars', chars); renderChars(); };
+    row.append(name, sel, 'тон', p, pv, test, del);
+    box.append(row);
+  });
 }
 
 // ---------- голос ----------
@@ -236,6 +286,7 @@ function loadVoices() {
   [...voices].sort((a, b) => b.lang.startsWith('ru') - a.lang.startsWith('ru'))
     .forEach(x => sel.add(new Option(x.name + ' (' + x.lang + ')', x.voiceURI)));
   if (saved && voices.some(x => x.voiceURI === saved)) sel.value = saved;
+  renderChars();
 }
 speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
 $('voice').onchange = () => store.set('voice', $('voice').value);
@@ -250,10 +301,10 @@ function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 19\nНАСТРОЙКИ: ' + set + '\n'
+  return 'ВЕРСИЯ 21\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
-    + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | текст):\n'
-    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.text].join(' | ')).join('\n')
+    + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | кто | текст):\n'
+    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.who || '-', e.text].join(' | ')).join('\n')
     + '\n\nВСЕ ЧТЕНИЯ (время | решение | распознанный текст):\n' + reads.join('\n');
 }
 $('report').onclick = async () => {
@@ -262,16 +313,18 @@ $('report').onclick = async () => {
   catch { const b = $('reportBox'); b.style.display = 'block'; b.value = r; b.select(); status('Скопируй текст из поля ниже (Ctrl+C)'); }
 };
 
-function say(t) {
-  const line = document.createElement('div'); line.textContent = '🔊 ' + t; $('log').prepend(line);
+function say(t, who) {
+  const line = document.createElement('div'); line.textContent = '🔊 ' + (who ? who + ': ' : '') + t; $('log').prepend(line);
   const maxq = +$('maxq').value;
   if ($('interrupt').checked || (maxq && queued >= maxq)) silence();
-  const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, rate: 0}, t0 = performance.now();
+  const c = who && chars[who];
+  const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, who: who || '', rate: 0}, t0 = performance.now();
   said.push(entry); if (said.length > 60) said.shift();
-  const u = new SpeechSynthesisUtterance(t), vo = voices.find(x => x.voiceURI === $('voice').value), g = gen;
+  const u = new SpeechSynthesisUtterance(t), vo = voices.find(x => x.voiceURI === ((c && c.voice) || $('voice').value)), g = gen;
   const wantRu = /\p{Script=Cyrillic}/u.test(t);
   // английский голос на русском тексте читает с акцентом — тогда отдаём системному русскому голосу
   if (vo && (!wantRu || vo.lang.toLowerCase().startsWith('ru'))) { u.voice = vo; u.lang = vo.lang; } else u.lang = wantRu ? 'ru-RU' : 'en-US';
+  u.pitch = c ? c.pitch : 1;
   entry.queue = queued;
   u.rate = Math.min(2.5, +$('rate').value + +$('boost').value * queued); // чем больше фраз ждёт, тем быстрее читаем
   entry.rate = u.rate;
@@ -344,7 +397,7 @@ console.assert(clean('уверены, что это лучший вариант 
 console.assert(splitSpeaker('Лусия: Ведет себя прилично.').text === 'Ведет себя прилично.', 'speaker');
 console.assert(junk('я ке хо не й') && !junk('Политики, а') && !junk('Да.') && !junk('Я понимаю, о чем вы...'), 'junk');
 console.assert(same('чем вы...', 'понимаю, о чем вы...'), 'same fragment');
-console.assert(tail('Мы будем уже далеко.', 'Ну, мы будем...') === 'уже далеко.' && splitSpeaker('- Датч: Послушайте...').text === 'Послушайте...' && splitSpeaker('Датч:').text === '' && tail('Нужно обустроить здесь лагерь.', 'Нужно обустроить здесь') === 'лагерь.' && tail('Мисс Гримшо...', 'Мисс Гримшо...') === '', 'tail');
+console.assert(!same('У нас выдалась...', 'Другого выбора у нас') && tail('Мы будем уже далеко.', 'Ну, мы будем...') === 'уже далеко.' && splitSpeaker('- Датч: Послушайте...').text === 'Послушайте...' && splitSpeaker('Датч:').text === '' && tail('Нужно обустроить здесь лагерь.', 'Нужно обустроить здесь') === 'лагерь.' && tail('Мисс Гримшо...', 'Мисс Гримшо...') === '', 'tail');
 console.assert(same('Лежать!', '- Лежать!') && caps('ДЕНЬГИ ПРЯМО СЕЙЧАС') && !caps('Руки вверх!'), 'same dash / caps');
 console.assert(clean('т й Садитесь.') === 'Садитесь.' && clean('О И чем эти разговоры?') === 'О И чем эти разговоры?' && clean('- Садитесь.') === '- Садитесь.', 'clean lead letters');
 console.assert(clean('Я Стефани.') === 'Я Стефани.' && clean('В доме тихо.') === 'В доме тихо.', 'clean keeps real words');
