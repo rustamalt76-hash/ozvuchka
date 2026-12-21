@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AR Озвучка субтитров</title>
+<style>
+  body{margin:0;font:15px system-ui,sans-serif;background:#16181c;color:#e8e8e8}
+  header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:10px;background:#1f2228;position:sticky;top:0;z-index:2}
+  label{display:flex;gap:6px;align-items:center}
+  select,button,input[type=number]{font:inherit;background:#2b2f37;color:#eee;border:1px solid #444;border-radius:6px;padding:5px 8px}
+  button{cursor:pointer}
+  #go{background:#2f6f3e;font-weight:600}
+  #stage{position:relative;max-width:1100px;margin:10px auto}
+  #v{width:100%;height:auto;display:block;background:#000;min-height:120px}
+  #ov{position:absolute;inset:0;touch-action:none;cursor:crosshair}
+  .box{max-width:1100px;margin:8px auto;padding:0 10px}
+  #pre{max-width:100%;border:1px solid #444;background:#fff}
+  #status{color:#9ad}
+  #log{white-space:pre-wrap;color:#cfcfcf;max-height:240px;overflow:auto;border-top:1px solid #333;padding-top:6px}
+  small{color:#888}
+</style>
+</head>
+<body>
+<header>
+  <label>Источник
+    <select id="src"><option value="screen">Экран / вкладка (ПК)</option><option value="camera">Камера / карта захвата</option></select>
+  </label>
+  <label>Устройство <select id="cam"><option value="">по умолчанию</option></select></label>
+  <button id="connect">Подключить</button>
+  <label>Язык текста <select id="lang"><option value="rus">русский</option><option value="rus+eng">рус + англ</option><option value="eng">английский</option></select></label>
+  <label>Голос <select id="voice"></select></label>
+  <button id="test">🔊 Тест</button>
+  <label>Скорость <input id="rate" type="range" min="0.6" max="2" step="0.1" value="1.5"></label>
+  <label title="Белые/светлые субтитры на тёмном фоне"><input id="white" type="checkbox" checked> светлый текст</label>
+  <label>Порог <input id="th" type="range" min="40" max="240" value="190"></label>
+  <label title="Слова, в которых распознавание уверено меньше, отбрасываются. Мусор остаётся — подними; пропадают нормальные слова — опусти">Уверенность <input id="conf" type="range" min="0" max="95" value="60"></label>
+  <label>Пауза, мс <input id="gap" type="number" min="0" max="3000" step="50" value="0" style="width:70px"></label>
+  <label title="Сколько одинаковых чтений подряд нужно до озвучки: 1 — быстрее, 2 — меньше мусора">Чтений <select id="need"><option selected>1</option><option>2</option></select></label>
+  <label title="Если голос не успел дочитать, следующая фраза читается быстрее на это значение">Догонять +<input id="boost" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+  <label title="Если голос отстал на столько фраз — бросить их и читать сразу текущую">Пропуск при отставании <select id="maxq"><option value="0">выкл</option><option>1</option><option selected>2</option><option>3</option></select></label>
+  <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
+  <button id="go">▶ Старт</button>
+  <button id="report">📋 Скопировать журнал</button>
+</header>
+
+<div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+<div class="box">
+  <div id="status">1) Выбери источник и нажми «Подключить». 2) Мышкой/пальцем обведи полосу субтитров. 3) «Старт».</div>
+  <p><small>Что видит распознавание (текст должен быть чёрным на белом — крути «Порог» и «светлый текст»):</small><br><canvas id="pre" width="10" height="10"></canvas></p>
+  <textarea id="reportBox" style="display:none;width:100%;height:200px"></textarea>
+  <div id="log"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), ov = $('ov'), pre = $('pre');
+const ctxO = ov.getContext('2d'), ctxP = pre.getContext('2d', {willReadFrequently: true});
+const store = {
+  get(k, d) { try { const x = localStorage.getItem('arsub_' + k); return x ? JSON.parse(x) : d; } catch { return d; } },
+  set(k, x) { try { localStorage.setItem('arsub_' + k, JSON.stringify(x)); } catch {} }
+};
+const status = t => $('status').textContent = t;
+const clamp = x => Math.max(0, Math.min(1, x));
+
+let rect = store.get('rect', {x: .1, y: .78, w: .8, h: .17});
+let stream = null, worker = null, running = false;
+
+// ---------- источник видео ----------
+async function listCams() {
+  const sel = $('cam'), cur = sel.value;
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  sel.innerHTML = '<option value="">по умолчанию</option>';
+  devs.forEach((d, i) => sel.add(new Option(d.label || ('Камера ' + (i + 1)), d.deviceId)));
+  sel.value = cur;
+}
+function stopStream() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+$('connect').onclick = async () => {
+  stopStream();
+  try {
+    if ($('src').value === 'screen') {
+      if (!navigator.mediaDevices.getDisplayMedia) return status('Захват экрана есть только в браузере на ПК. На телефоне выбери «Камера».');
+      stream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
+    } else {
+      const id = $('cam').value, base = {width: {ideal: 1920}, height: {ideal: 1080}};
+      stream = await navigator.mediaDevices.getUserMedia({video: id ? {...base, deviceId: {exact: id}} : {...base, facingMode: 'environment'}});
+    }
+  } catch (e) { return status('Нет доступа к видео: ' + e.message); }
+  stream.getVideoTracks()[0].onended = () => { running = false; $('go').textContent = '▶ Старт'; status('Видео отключено'); };
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+  listCams().catch(() => {});
+  status('Видео есть. Обведи полосу субтитров и жми «Старт».');
+};
+
+// ---------- рамка субтитров ----------
+function draw() {
+  ov.width = v.clientWidth; ov.height = v.clientHeight;
+  const W = ov.width, H = ov.height, r = {x: rect.x * W, y: rect.y * H, w: rect.w * W, h: rect.h * H};
+  ctxO.clearRect(0, 0, W, H);
+  ctxO.fillStyle = 'rgba(0,0,0,.45)'; ctxO.fillRect(0, 0, W, H);
+  ctxO.clearRect(r.x, r.y, r.w, r.h);
+  ctxO.strokeStyle = '#4fd1ff'; ctxO.lineWidth = 2; ctxO.strokeRect(r.x, r.y, r.w, r.h);
+}
+v.addEventListener('loadedmetadata', draw);
+window.addEventListener('resize', draw);
+let drag = null;
+const pt = e => { const b = ov.getBoundingClientRect(); return {x: clamp((e.clientX - b.left) / b.width), y: clamp((e.clientY - b.top) / b.height)}; };
+ov.addEventListener('pointerdown', e => { drag = pt(e); ov.setPointerCapture(e.pointerId); });
+ov.addEventListener('pointermove', e => {
+  if (!drag) return; const p = pt(e);
+  rect = {x: Math.min(drag.x, p.x), y: Math.min(drag.y, p.y), w: Math.abs(p.x - drag.x), h: Math.abs(p.y - drag.y)}; draw();
+});
+ov.addEventListener('pointerup', () => {
+  drag = null;
+  if (rect.w < .02 || rect.h < .02) rect = store.get('rect', {x: .1, y: .78, w: .8, h: .17}); // случайный клик — вернуть старую рамку
+  store.set('rect', rect); draw();
+});
+
+// ---------- кадр -> чёрно-белая полоса ----------
+function grab() {
+  const W = v.videoWidth, H = v.videoHeight; if (!W) return null;
+  const sx = rect.x * W, sy = rect.y * H, sw = rect.w * W, sh = rect.h * H;
+  const k = Math.max(0.5, Math.min(3, 100 / sh)); // полоса ~100px: мелкое увеличиваем, крупное уменьшаем — так быстрее
+  pre.width = Math.round(sw * k); pre.height = Math.round(sh * k);
+  ctxP.drawImage(v, sx, sy, sw, sh, 0, 0, pre.width, pre.height);
+  const img = ctxP.getImageData(0, 0, pre.width, pre.height), d = img.data, th = +$('th').value, light = $('white').checked;
+  for (let i = 0; i < d.length; i += 4) {
+    const g = .299 * d[i] + .587 * d[i + 1] + .114 * d[i + 2];
+    const isText = light ? g > th : g < th;
+    d[i] = d[i + 1] = d[i + 2] = isText ? 0 : 255;
+  }
+  ctxP.putImageData(img, 0, 0);
+  sig = new Uint8Array(Math.ceil(d.length / 32));
+  for (let i = 0, j = 0; i < d.length; i += 32, j++) sig[j] = d[i]; // каждый 8-й пиксель — «отпечаток» полосы
+  return pre;
+}
+// полоса изменилась с прошлого распознавания? Висящий субтитр не перечитываем — новый ловим сразу
+let sig = null, ocrSig = null;
+function changed() {
+  if (!ocrSig || ocrSig.length !== sig.length) return true;
+  let diff = 0;
+  for (let j = 0; j < sig.length; j++) diff += sig[j] !== ocrSig[j];
+  return diff / sig.length > 0.005;
+}
+
+// ---------- текст: чистка, сравнение ----------
+const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&]/g, '').replace(/\s+/g, ' ').trim()
+  .replace(/([.!?…,])\s+\p{Lu}$/u, '$1') // одинокая буква после конца фразы («…камеру. В») — пятно от картинки
+  .replace(/^[=\d]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
+const letters = s => (s.match(/\p{L}/gu) || []).length;
+function sim(a, b) { // 1 = одинаковые строки, 0 = совсем разные (Левенштейн)
+  if (a === b) return 1; if (!a || !b) return 0;
+  let p = Array.from({length: b.length + 1}, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const c = [i];
+    for (let j = 1; j <= b.length; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    p = c;
+  }
+  return 1 - p[b.length] / Math.max(a.length, b.length);
+}
+
+// та же фраза, прочитанная с потерянным словом? Сравниваем по словам, а не по буквам
+const words = s => [...new Set(s.toLowerCase().match(/\p{L}+/gu) || [])];
+function same(a, b) {
+  const A = words(a), B = words(b), n = Math.min(A.length, B.length);
+  if (n < 3) return sim(a.toLowerCase(), b.toLowerCase()) > .8; // короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
+  return A.filter(w => B.includes(w)).length / n >= .6;
+}
+// shortcut: если сначала прочитался кусок фразы, полная версия уже не озвучится (считается повтором); лечится «Чтений: 2» ценой задержки
+let prev = '', stable = 0, recent = [];
+function handle(t) {
+  if (letters(t) < 3) { recent = []; prev = ''; stable = 0; return; } // субтитр исчез — следующую такую же фразу можно читать снова
+  if (same(t, prev)) stable++; else { stable = 1; prev = t; }
+  if (stable === +$('need').value && !recent.some(r => same(t, r))) { recent = [t, ...recent].slice(0, 3); say(t); }
+}
+
+// ---------- голос ----------
+let voices = [];
+function loadVoices() {
+  voices = speechSynthesis.getVoices();
+  const sel = $('voice'), saved = store.get('voice', '');
+  sel.innerHTML = '';
+  [...voices].sort((a, b) => b.lang.startsWith('ru') - a.lang.startsWith('ru'))
+    .forEach(x => sel.add(new Option(x.name + ' (' + x.lang + ')', x.voiceURI)));
+  if (saved && voices.some(x => x.voiceURI === saved)) sel.value = saved;
+}
+speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
+$('voice').onchange = () => store.set('voice', $('voice').value);
+// ---------- журнал для диагностики ----------
+const ocrTimes = [], said = [];
+let lastOcr = 0, queued = 0, gen = 0; // queued — сколько фраз сейчас читается или ждёт голоса; gen — номер «поколения» очереди
+function silence() { // сбросить всё, что звучит и ждёт
+  said.forEach(e => { if (e.wait === undefined && !e.done) e.skipped = true; });
+  gen++; queued = 0; speechSynthesis.cancel();
+}
+function report() {
+  const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
+  const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
+    + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
+  return 'НАСТРОЙКИ: ' + set + '\n'
+    + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
+    + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | текст):\n'
+    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.text].join(' | ')).join('\n');
+}
+$('report').onclick = async () => {
+  const r = report();
+  try { await navigator.clipboard.writeText(r); status('Журнал скопирован — вставь его в чат (Ctrl+V)'); }
+  catch { const b = $('reportBox'); b.style.display = 'block'; b.value = r; b.select(); status('Скопируй текст из поля ниже (Ctrl+C)'); }
+};
+
+function say(t) {
+  const line = document.createElement('div'); line.textContent = '🔊 ' + t; $('log').prepend(line);
+  const maxq = +$('maxq').value;
+  if ($('interrupt').checked || (maxq && queued >= maxq)) silence();
+  const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, rate: 0}, t0 = performance.now();
+  said.push(entry); if (said.length > 60) said.shift();
+  const u = new SpeechSynthesisUtterance(t), vo = voices.find(x => x.voiceURI === $('voice').value), g = gen;
+  if (vo) { u.voice = vo; u.lang = vo.lang; } else u.lang = 'ru-RU';
+  entry.queue = queued;
+  u.rate = Math.min(2.5, +$('rate').value + +$('boost').value * queued); // чем больше фраз ждёт, тем быстрее читаем
+  entry.rate = u.rate;
+  queued++;
+  u.onstart = () => entry.wait = Math.round(performance.now() - t0);
+  u.onend = u.onerror = () => { entry.done = true; if (g === gen) queued = Math.max(0, queued - 1); }; // события от сброшенных фраз счётчик не трогают
+  speechSynthesis.speak(u);
+}
+$('test').onclick = () => say('Проверка голоса. Субтитры будут звучать так.');
+
+// ---------- основной цикл ----------
+$('lang').onchange = async () => { if (worker) { await worker.terminate(); worker = null; } };
+async function loop() {
+  while (running) {
+    const c = grab();
+    if (c && changed()) {
+      ocrSig = sig;
+      const t0 = performance.now();
+      const {data} = await worker.recognize(c), min = +$('conf').value;
+      lastOcr = Math.round(performance.now() - t0);
+      ocrTimes.push(lastOcr); if (ocrTimes.length > 200) ocrTimes.shift();
+      status('Читаю субтитры… одно чтение ' + lastOcr + ' мс');
+      // пятна от картинки распознаются как «слова» с низкой уверенностью — выкидываем их
+      const text = data.words ? data.words.filter(w => w.confidence >= min).map(w => w.text).join(' ') : data.text;
+      handle(clean(text));
+    }
+    await new Promise(r => setTimeout(r, Math.max(30, +$('gap').value))); // кадр сравнивается ~30 раз в секунду, это дёшево
+  }
+}
+$('go').onclick = async () => {
+  if (running) { running = false; silence(); $('go').textContent = '▶ Старт'; return status('Пауза'); }
+  if (!v.videoWidth) return status('Сначала подключи видео');
+  if (!worker) {
+    status('Загружаю распознавание (первый раз может занять полминуты)…');
+    try {
+      worker = await Tesseract.createWorker($('lang').value);
+      await worker.setParameters({tessedit_pageseg_mode: '6'}); // «один блок текста» — не ищет колонки и картинки, быстрее
+    }
+    catch (e) { return status('Не удалось загрузить распознавание (нужен интернет): ' + e.message); }
+  }
+  running = true; prev = ''; stable = 0; recent = []; ocrSig = null;
+  $('go').textContent = '⏸ Пауза'; status('Читаю субтитры…');
+  loop().catch(e => { running = false; $('go').textContent = '▶ Старт'; status('Ошибка: ' + e.message); });
+};
+
+// все настройки шапки запоминаются (голос и устройство — отдельно, их список грузится позже)
+document.querySelectorAll('header input, header select').forEach(x => {
+  if (x.id === 'voice' || x.id === 'cam') return;
+  const k = 'set_' + x.id, saved = store.get(k, null);
+  if (saved !== null) x.type === 'checkbox' ? x.checked = saved : x.value = saved;
+  x.addEventListener('change', () => store.set(k, x.type === 'checkbox' ? x.checked : x.value));
+});
+
+// цифра рядом с каждым ползунком
+document.querySelectorAll('input[type=range]').forEach(r => {
+  const o = document.createElement('b'); o.style.minWidth = '2.2em'; r.after(o);
+  const show = () => o.textContent = r.value; r.addEventListener('input', show); show();
+});
+
+// самопроверка логики сравнения (смотреть в консоли F12)
+console.assert(sim('привет', 'привет') === 1, 'sim equal');
+console.assert(sim('привет мир', 'привет мир!') > .8, 'sim near');
+console.assert(sim('да', 'нет') < .7, 'sim far');
+console.assert(letters(clean(' | ~ ')) === 0, 'clean junk');
+console.assert(clean('Я пошел туда. В') === 'Я пошел туда.', 'clean tail');
+console.assert(clean('& Я был первым') === 'Я был первым', 'clean head');
+console.assert(clean('4 Пойдем, мальчик.') === 'Пойдем, мальчик.' && clean('= Убери его!') === 'Убери его!', 'clean lead junk');
+console.assert(clean('10 баксов на то') === '10 баксов на то', 'clean keeps numbers');
+console.assert(clean('Я вижу. В доме') === 'Я вижу. В доме', 'clean keeps real В');
+console.assert(same('Эй, чувак! лестницу.', 'Эй, чувак! Лестница, лестницу.'), 'same partial');
+console.assert(same('тебя беседой. - Поторапливайся!', '- Да, я поддерживаю тебя беседой. - Поторапливайся!'), 'same partial 2');
+console.assert(!same('Давай, давай.', 'Давай! Вперед.'), 'short differ');
+console.assert(!same('Ладно, это место чертовски жуткое.', 'Итан, не хочешь быть полезным?'), 'differ');
+</script>
+</body>
