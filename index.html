@@ -44,7 +44,7 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 23</small>
+  <small style="margin-left:auto">версия 24</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
@@ -253,6 +253,11 @@ function tail(t, s) {
   return i < 0 ? '' : tw.slice(i + 1).join(' ');
 }
 
+// голоса Piper (нейросеть в браузере) — нужны спискам голосов ещё до загрузки страницы до конца
+const PIPER = {
+  'piper:irina': 'Piper · Ирина (жен.)', 'piper:denis': 'Piper · Денис (муж.)',
+  'piper:dmitri': 'Piper · Дмитрий (муж.)', 'piper:ruslan': 'Piper · Руслан (муж.)'
+};
 // ---------- персонажи ----------
 // имя -> {voice: '' = основной голос, pitch}; новым сразу даём разную высоту тона, чтобы различались до настройки
 let chars = store.get('chars', {});
@@ -277,14 +282,15 @@ function renderChars() {
     name.onchange = () => { const nn = name.value.trim(); if (!nn || nn === n || chars[nn]) { name.value = n; return; } chars[nn] = c; delete chars[n]; store.set('chars', chars); renderChars(); };
     const sel = document.createElement('select');
     sel.add(new Option('основной голос', ''));
+    Object.entries(PIPER).forEach(([id, nm]) => sel.add(new Option(nm, id)));
     sorted.forEach(v => sel.add(new Option(v.name + ' (' + v.lang + ')', v.voiceURI)));
-    sel.value = voices.some(v => v.voiceURI === c.voice) ? c.voice : '';
-    sel.onchange = () => { c.voice = sel.value; store.set('chars', chars); };
+    sel.value = (PIPER[c.voice] || voices.some(v => v.voiceURI === c.voice)) ? c.voice : '';
+    sel.onchange = () => { c.voice = sel.value; store.set('chars', chars); if (PIPER[c.voice]) piperVoice(c.voice).catch(e => status('Голос Piper не сработал: ' + e.message)); }; // скачать заранее, а не на первой реплике
     const p = document.createElement('input'); Object.assign(p, {type: 'range', min: 0.5, max: 1.5, step: 0.05, value: c.pitch});
     const pv = document.createElement('span'); pv.textContent = (+c.pitch).toFixed(2);
     p.oninput = () => { c.pitch = +p.value; pv.textContent = c.pitch.toFixed(2); store.set('chars', chars); };
     const test = document.createElement('button'); test.textContent = '🔊'; test.title = 'Проверить голос';
-    test.onclick = () => say('Привет, это ' + n + '.', n);
+    test.onclick = () => { ctx().resume(); say('Привет, это ' + n + '.', n); };
     const del = document.createElement('button'); del.textContent = '✕'; del.title = 'Удалить (лишний или ошибочно распознанный)';
     del.onclick = () => { delete chars[n]; store.set('chars', chars); renderChars(); };
     row.append(name, sel, 'тон', p, pv, test, del);
@@ -300,27 +306,28 @@ function loadVoices() {
   sel.innerHTML = '';
   [...voices].sort((a, b) => b.lang.startsWith('ru') - a.lang.startsWith('ru'))
     .forEach(x => sel.add(new Option(x.name + ' (' + x.lang + ')', x.voiceURI)));
-  if (saved && voices.some(x => x.voiceURI === saved)) sel.value = saved;
+  Object.entries(PIPER).forEach(([id, n]) => sel.add(new Option(n, id))); // в конце: по умолчанию остаётся системный голос, Piper качается только по выбору
+  if (saved && (PIPER[saved] || voices.some(x => x.voiceURI === saved))) sel.value = saved;
   renderChars();
 }
 speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
-$('voice').onchange = () => store.set('voice', $('voice').value);
+$('voice').onchange = () => { store.set('voice', $('voice').value); if (PIPER[$('voice').value]) piperVoice($('voice').value).catch(e => status('Голос Piper не сработал: ' + e.message)); };
 // ---------- журнал для диагностики ----------
 const ocrTimes = [], said = [];
 let lastOcr = 0, queued = 0, gen = 0; // queued — сколько фраз сейчас читается или ждёт голоса; gen — номер «поколения» очереди
 function silence() { // сбросить всё, что звучит и ждёт
   if (typeof hold !== 'undefined' && hold) { clearTimeout(hold.timer); hold = null; }
   said.forEach(e => { if (e.wait === undefined && !e.done) e.skipped = true; });
-  gen++; queued = 0; speechSynthesis.cancel();
+  gen++; queued = 0; sayQueue.length = 0; speechSynthesis.cancel(); if (stopCurrent) stopCurrent();
 }
 function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 23\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
+  return 'ВЕРСИЯ 24\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? voiceName(c.voice) : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
-    + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | кто | текст):\n'
-    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.who || '-', e.text].join(' | ')).join('\n')
+    + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | кто | голос | текст):\n'
+    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.who || '-', e.voice || '', e.text].join(' | ')).join('\n')
     + '\n\nВСЕ ЧТЕНИЯ (время | решение | распознанный текст):\n' + reads.join('\n');
 }
 $('report').onclick = async () => {
@@ -329,27 +336,138 @@ $('report').onclick = async () => {
   catch { const b = $('reportBox'); b.style.display = 'block'; b.value = r; b.select(); status('Скопируй текст из поля ниже (Ctrl+C)'); }
 };
 
+// ---------- Piper: нейроголоса прямо в браузере (без интернета после первой загрузки) ----------
+const PIPER_HF = 'https://huggingface.co/diffusionstudio/piper-voices/resolve/main/ru/ru_RU/';
+const PIPER_WASM = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize';
+const ORT_JS = 'https://cdnjs.cloudflare.com/ajax/libs/onnxruntime-web/1.18.0/ort.min.js';
+const voiceName = id => PIPER[id] || voices.find(v => v.voiceURI === id)?.name || id;
+const scripts = {};
+const loadScript = src => scripts[src] ??= new Promise((ok, fail) => {
+  const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = () => fail(new Error('не загрузилось ' + src)); document.head.append(el);
+});
+async function cachedBytes(url, label) { // модель ~60 МБ: качаем один раз и кладём в кэш браузера
+  let cache = null;
+  try { cache = await caches.open('ar-piper'); const hit = await cache.match(url); if (hit) return await hit.arrayBuffer(); } catch {}
+  const res = await fetch(url); if (!res.ok) throw new Error('загрузка ' + res.status);
+  const total = +res.headers.get('content-length') || 0, reader = res.body.getReader(), parts = []; let got = 0;
+  for (;;) { const {done, value} = await reader.read(); if (done) break; parts.push(value); got += value.length;
+    if (total) status('Скачиваю голос ' + label + ': ' + Math.round(got / total * 100) + '%'); }
+  const blob = new Blob(parts);
+  try { if (cache) await cache.put(url, new Response(blob)); } catch {}
+  status('Голос ' + label + ' готов');
+  return blob.arrayBuffer();
+}
+const piperVoices = {}; // id -> Promise<{session, config}>: модель грузится один раз и остаётся в памяти
+function piperVoice(id) {
+  return piperVoices[id] ??= (async () => {
+    await loadScript(ORT_JS);
+    ort.env.wasm.wasmPaths = 'https://cdnjs.cloudflare.com/ajax/libs/onnxruntime-web/1.18.0/';
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? navigator.hardwareConcurrency : 1; // GitHub Pages без изоляции — потоки недоступны
+    const name = id.split(':')[1], base = PIPER_HF + name + '/medium/ru_RU-' + name + '-medium.onnx';
+    const config = JSON.parse(new TextDecoder().decode(await cachedBytes(base + '.json', PIPER[id])));
+    const session = await ort.InferenceSession.create(await cachedBytes(base, PIPER[id]), {executionProviders: ['wasm']});
+    return {session, config};
+  })().catch(e => { delete piperVoices[id]; throw e; });
+}
+// текст → номера звуков (espeak внутри wasm). Модуль с 18 МБ словарей создаётся один раз и потом только вызывается
+let phonemizer = null, phonemeWaiter = null, phonemeChain = Promise.resolve();
+function getPhonemizer() {
+  return phonemizer ??= loadScript(PIPER_WASM + '.js').then(() => createPiperPhonemize({
+    print: d => { const w = phonemeWaiter; phonemeWaiter = null; if (w) w.ok(JSON.parse(d).phoneme_ids); },
+    printErr: m => { const w = phonemeWaiter; phonemeWaiter = null; if (w) w.fail(new Error(m)); },
+    locateFile: u => u.endsWith('.wasm') ? PIPER_WASM + '.wasm' : u.endsWith('.data') ? PIPER_WASM + '.data' : u
+  })).catch(e => { phonemizer = null; throw e; });
+}
+function phonemeIds(text, espeakVoice) {
+  const run = phonemeChain.then(async () => { // по одной фразе за раз: ответ приходит через общий print
+    const m = await getPhonemizer();
+    return new Promise((ok, fail) => {
+      phonemeWaiter = {ok, fail};
+      m.callMain(['-l', espeakVoice, '--input', JSON.stringify([{text}]), '--espeak_data', '/espeak-ng-data']);
+      if (phonemeWaiter) { phonemeWaiter = null; fail(new Error('espeak не ответил')); }
+    });
+  });
+  phonemeChain = run.catch(() => {});
+  return run;
+}
+let audioCtx = null;
+const ctx = () => audioCtx ??= new AudioContext();
+async function piperSynth(id, text, speed) {
+  const {session, config} = await piperVoice(id);
+  const ids = await phonemeIds(text, config.espeak.voice), inf = config.inference;
+  const feeds = {
+    input: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
+    input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
+    scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale, inf.length_scale / speed, inf.noise_w]), [3])
+  };
+  if (Object.keys(config.speaker_id_map || {}).length) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
+  const pcm = (await session.run(feeds)).output.data;
+  const buf = ctx().createBuffer(1, pcm.length, config.audio.sample_rate);
+  buf.copyToChannel(pcm, 0);
+  return buf;
+}
+
+// ---------- общая очередь голоса (системные голоса и Piper вперемешку, по порядку) ----------
+const sayQueue = [];
+let playing = false, stopCurrent = null;
 function say(t, who) {
   const line = document.createElement('div'); line.textContent = '🔊 ' + (who ? who + ': ' : '') + t; $('log').prepend(line);
   const maxq = +$('maxq').value;
   if ($('interrupt').checked || (maxq && queued >= maxq)) silence();
   const c = who && chars[who];
-  const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, who: who || '', rate: 0}, t0 = performance.now();
+  const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, who: who || '', rate: 0, t0: performance.now()};
   said.push(entry); if (said.length > 60) said.shift();
-  const u = new SpeechSynthesisUtterance(t), vo = voices.find(x => x.voiceURI === ((c && c.voice) || $('voice').value)), g = gen;
-  const wantRu = /\p{Script=Cyrillic}/u.test(t);
+  const voiceId = (c && c.voice) || $('voice').value, pitch = c ? c.pitch : 1;
+  entry.queue = queued;
+  entry.rate = Math.min(2.5, +$('rate').value + +$('boost').value * queued); // чем больше фраз ждёт, тем быстрее читаем
+  entry.voice = voiceName(voiceId);
+  const item = {t, voiceId, pitch, rate: entry.rate, entry, g: gen};
+  // Piper синтезирует заранее, пока звучит предыдущая фраза. Высота тона — через скорость проигрывания, поэтому
+  // синтезируем во столько же раз медленнее: итоговый темп остаётся как задан
+  if (PIPER[voiceId]) item.audio = piperSynth(voiceId, t, item.rate / pitch).catch(e => { status('Голос Piper не сработал: ' + e.message); return null; });
+  queued++; sayQueue.push(item); pump();
+}
+async function pump() {
+  if (playing) return;
+  playing = true;
+  while (sayQueue.length) {
+    const it = sayQueue.shift();
+    if (it.g !== gen) continue;
+    await (it.audio ? playPiper(it) : playSystem(it));
+    it.entry.done = true;
+    stopCurrent = null;
+    if (it.g === gen) queued = Math.max(0, queued - 1);
+  }
+  playing = false;
+}
+function started(it) { it.entry.wait = Math.round(performance.now() - it.entry.t0); }
+async function playPiper(it) {
+  const buf = await it.audio;
+  if (!buf || it.g !== gen) return;
+  const c = ctx(); if (c.state !== 'running') await c.resume();
+  const src = c.createBufferSource(); src.buffer = buf; src.playbackRate.value = it.pitch; src.connect(c.destination);
+  return new Promise(done => {
+    const guard = setTimeout(done, buf.duration / it.pitch * 1000 + 1500); // звук не доиграл (вкладка свернута, нет устройства) — очередь не зависает
+    const fin = () => { clearTimeout(guard); done(); };
+    src.onended = fin; stopCurrent = () => { try { src.stop(); } catch {} fin(); };
+    started(it); src.start();
+  });
+}
+function playSystem(it) {
+  const u = new SpeechSynthesisUtterance(it.t), vo = voices.find(x => x.voiceURI === it.voiceId);
+  const wantRu = /\p{Script=Cyrillic}/u.test(it.t);
   // английский голос на русском тексте читает с акцентом — тогда отдаём системному русскому голосу
   if (vo && (!wantRu || vo.lang.toLowerCase().startsWith('ru'))) { u.voice = vo; u.lang = vo.lang; } else u.lang = wantRu ? 'ru-RU' : 'en-US';
-  u.pitch = c ? c.pitch : 1;
-  entry.queue = queued;
-  u.rate = Math.min(2.5, +$('rate').value + +$('boost').value * queued); // чем больше фраз ждёт, тем быстрее читаем
-  entry.rate = u.rate;
-  queued++;
-  u.onstart = () => entry.wait = Math.round(performance.now() - t0);
-  u.onend = u.onerror = () => { entry.done = true; if (g === gen) queued = Math.max(0, queued - 1); }; // события от сброшенных фраз счётчик не трогают
-  speechSynthesis.speak(u);
+  u.pitch = it.pitch; u.rate = it.rate;
+  return new Promise(done => {
+    const guard = setTimeout(done, 3000 + it.t.length * 120 / it.rate); // shortcut: Chrome иногда не присылает «конец фразы» — не даём очереди зависнуть
+    const fin = () => { clearTimeout(guard); done(); };
+    u.onstart = () => started(it); u.onend = u.onerror = fin;
+    stopCurrent = () => { speechSynthesis.cancel(); fin(); };
+    speechSynthesis.speak(u);
+  });
 }
-$('test').onclick = () => say('Проверка голоса. Субтитры будут звучать так.');
+$('test').onclick = () => { ctx().resume(); say('Проверка голоса. Субтитры будут звучать так.'); };
 
 // ---------- основной цикл ----------
 $('lang').onchange = async () => { if (worker) { await worker.terminate(); worker = null; } };
@@ -371,6 +489,7 @@ async function loop() {
   }
 }
 $('go').onclick = async () => {
+  ctx().resume();
   if (running) { running = false; silence(); $('go').textContent = '▶ Старт'; return status('Пауза'); }
   if (!v.videoWidth) return status('Сначала подключи видео');
   if (!worker) {
