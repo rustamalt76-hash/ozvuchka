@@ -44,7 +44,7 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 22</small>
+  <small style="margin-left:auto">версия 23</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
@@ -163,7 +163,7 @@ function readyToRead() {
 
 // ---------- текст: чистка, сравнение ----------
 const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&@]/g, '').replace(/\s+/g, ' ').trim()
-  .replace(/([.!?…,»])\s+\S{1,2}$/u, '$1') // 1–2 знака после конца фразы («…для вас? р», «…камеру. В») — пятно от картинки
+  .replace(/([.!?…,»])(?:\s+\S{1,2})+$/u, '$1') // 1–2 знака после конца фразы («…для вас? р», «…камеру. В») — пятно от картинки
   .replace(/^(?:[^\sаивкосуяАИВКОСУЯ\p{N}\p{P}]\s+)+(?=\S)/u, '') // «т й Садитесь» — одиночные буквы, которые не бывают русским словом
   .replace(/^[=\d:]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
 // «Лусия: текст» → имя отдельно, читаем только текст (имя пригодится для голосов персонажей)
@@ -210,8 +210,10 @@ function decide(raw) {
   if (junk(t)) { prev = ''; stable = 0; return 'мусор'; }
   if (caps(t)) { prev = ''; stable = 0; return 'капс'; }
   if (/\p{Lu}\p{L}+:\s*$/u.test(t)) { prev = ''; stable = 0; return 'мусор (имя в конце)'; } // «…погоду? В та Артур:» — каша на смене субтитров
-  if (same(t, prev)) stable++; else { stable = 1; prev = t; spokenHere = ''; }
   const now = Date.now();
+  if (who) lastNamedAt = now;
+  if (hold && who && same(t, hold.t)) { flushHold(who); return 'ОЗВУЧЕНО (имя дочиталось)'; } // «Дейви умер.» → через миг «Эбигейл: Дейви умер.»
+  if (same(t, prev)) stable++; else { flushHold(''); stable = 1; prev = t; spokenHere = ''; }
   recent = recent.filter(r => now - r.at < 8000); // повтор той же фразы через 8+ с снова читаем (камера даёт пустые кадры, по ним не сбрасываем)
   if (stable > +$('need').value && spokenHere) { // субтитр дописался (вторая строка появилась позже) — дочитываем хвост
     const rest = tail(t, spokenHere);
@@ -227,11 +229,22 @@ function decide(raw) {
     spokenHere = t; recent.unshift({t: rest, at: now}); say(rest, charOf(who) || hereWho);
     return 'ДОЧИТАНО: ' + rest;
   }
-  hereWho = charOf(who); spokenHere = t; recent.unshift({t, at: now}); say(t, hereWho);
+  spokenHere = t; recent.unshift({t, at: now});
+  if (!who && now - lastNamedAt < 60000) { // в игре пишут имена, а тут его нет: имя серое и проявляется позже текста — ждём его 0,6 с
+    hold = {t, timer: setTimeout(() => flushHold(''), 600)};
+    return 'ждёт имя';
+  }
+  hereWho = charOf(who); say(t, hereWho);
   return 'ОЗВУЧЕНО';
 }
+let hold = null, lastNamedAt = 0;
+function flushHold(whoNow) { // озвучить отложенную фразу — с дочитавшимся именем или основным голосом
+  if (!hold) return;
+  clearTimeout(hold.timer); const h = hold; hold = null;
+  hereWho = charOf(whoNow); say(h.t, hereWho);
+}
 const goodTail = r => r && letters(r) >= 3 && /[.!?…]$/.test(r); // хвост без точки в конце — мусор или ещё дописывается
-let spokenHere = '', hereWho = ''; // что уже озвучено из текущего субтитра и кем // что уже озвучено из текущего субтитра
+let spokenHere = '', hereWho = ''; // что уже озвучено из текущего субтитра и кем
 // часть t после уже прочитанного s: «Нужно обустроить здесь лагерь.» минус «Нужно обустроить здесь» = «лагерь.»
 function tail(t, s) {
   const norm = w => (w.toLowerCase().match(/\p{L}+/gu) || []).join('');
@@ -296,6 +309,7 @@ $('voice').onchange = () => store.set('voice', $('voice').value);
 const ocrTimes = [], said = [];
 let lastOcr = 0, queued = 0, gen = 0; // queued — сколько фраз сейчас читается или ждёт голоса; gen — номер «поколения» очереди
 function silence() { // сбросить всё, что звучит и ждёт
+  if (typeof hold !== 'undefined' && hold) { clearTimeout(hold.timer); hold = null; }
   said.forEach(e => { if (e.wait === undefined && !e.done) e.skipped = true; });
   gen++; queued = 0; speechSynthesis.cancel();
 }
@@ -303,7 +317,7 @@ function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 22\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
+  return 'ВЕРСИЯ 23\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
     + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | кто | текст):\n'
     + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.who || '-', e.text].join(' | ')).join('\n')
@@ -395,7 +409,7 @@ console.assert(clean('Я пошел туда. В') === 'Я пошел туда.'
 console.assert(clean('& Я был первым') === 'Я был первым', 'clean head');
 console.assert(clean('4 Пойдем, мальчик.') === 'Пойдем, мальчик.' && clean('= Убери его!') === 'Убери его!', 'clean lead junk');
 console.assert(clean('10 баксов на то') === '10 баксов на то', 'clean keeps numbers');
-console.assert(clean('уверены, что это лучший вариант для вас? р') === 'уверены, что это лучший вариант для вас?', 'clean tail 2');
+console.assert(clean('уверены, что это лучший вариант для вас? р') === 'уверены, что это лучший вариант для вас?' && clean('Дженни... р 1') === 'Дженни...' && clean('Иди в дом, парень! д :') === 'Иди в дом, парень!', 'clean tail 2');
 console.assert(splitSpeaker('Лусия: Ведет себя прилично.').text === 'Ведет себя прилично.', 'speaker');
 console.assert(junk('я ке хо не й') && !junk('Политики, а') && !junk('Да.') && !junk('Я понимаю, о чем вы...'), 'junk');
 console.assert(same('чем вы...', 'понимаю, о чем вы...'), 'same fragment');
