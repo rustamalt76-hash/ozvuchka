@@ -44,7 +44,7 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 21</small>
+  <small style="margin-left:auto">версия 22</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
@@ -167,9 +167,9 @@ const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&@]/g, '').replace(
   .replace(/^(?:[^\sаивкосуяАИВКОСУЯ\p{N}\p{P}]\s+)+(?=\S)/u, '') // «т й Садитесь» — одиночные буквы, которые не бывают русским словом
   .replace(/^[=\d:]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
 // «Лусия: текст» → имя отдельно, читаем только текст (имя пригодится для голосов персонажей)
-const splitSpeaker = s => { const m = s.match(/^[^\p{L}]*(\p{Lu}[\p{L}-]{1,15})\s*:\s*(.*)$/u); return m ? {who: m[1], text: m[2]} : {who: '', text: s}; }; // «- Датч: …», «. * Датч: …», «Датч:» без текста
+const splitSpeaker = s => { const m = s.match(/^[^\p{L}]*(\p{L}[\p{L}-]{1,15})\s*:\s*(.*)$/u); return m ? {who: m[1], text: m[2]} : {who: '', text: s}; }; // «- Датч: …», «. * Датч: …», «Датч:» без текста // и «атч: …» с потерянной первой буквой — charOf найдёт «Датч»
 // shortcut: строка целиком ЗАГЛАВНЫМИ — вывеска или надпись в игре, не субтитр; если в игре крик пишут капсом — убрать эту проверку
-const caps = s => !/\p{Ll}/u.test(s);
+const caps = s => letters(s) >= 3 && !/\p{Ll}/u.test(s); // «Я...» — не вывеска
 // каша из обрывков («я ке хо не й»): в строке из 3+ слов больше половины слов короче 3 букв
 const junk = s => { const w = s.match(/\p{L}+/gu) || []; return w.length >= 3 && w.filter(x => x.length >= 3).length / w.length < .3; }; // в русском много коротких слов («я», «о», «вы»), порог низкий
 const letters = s => (s.match(/\p{L}/gu) || []).length;
@@ -204,7 +204,9 @@ function handle(raw) {
 function decide(raw) {
   const {who, text: t} = splitSpeaker(raw);
   if (!raw) { prev = ''; stable = 0; return 'пусто'; }
-  if (letters(t) < (who ? 2 : 3)) { prev = ''; stable = 0; return 'мало букв'; } // с именем перед фразой и «Но...» — настоящий субтитр
+  if (!who && /^[^\p{L}]*:/u.test(raw)) { prev = ''; stable = 0; return 'мусор (имя не прочиталось)'; } // «‚ : Давай ‚ Артур» — следующий кадр обычно читается с именем
+  if (/\s\p{Lu}\p{L}+:\s/u.test(t)) { prev = ''; stable = 0; return 'мусор (имя в середине)'; } // «в дом, парень! Датч: Иди в» — строки прочитались вперемешку
+  if (letters(t) < (who ? 1 : 3)) { prev = ''; stable = 0; return 'мало букв'; } // с именем перед фразой и «Но...» — настоящий субтитр
   if (junk(t)) { prev = ''; stable = 0; return 'мусор'; }
   if (caps(t)) { prev = ''; stable = 0; return 'капс'; }
   if (/\p{Lu}\p{L}+:\s*$/u.test(t)) { prev = ''; stable = 0; return 'мусор (имя в конце)'; } // «…погоду? В та Артур:» — каша на смене субтитров
@@ -301,7 +303,7 @@ function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 21\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
+  return 'ВЕРСИЯ 22\nНАСТРОЙКИ: ' + set + '\nПЕРСОНАЖИ: ' + Object.entries(chars).map(([n, c]) => n + '=' + (c.voice ? (voices.find(v => v.voiceURI === c.voice)?.name || '?') : 'основной') + '/тон ' + c.pitch).join(', ') + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
     + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | кто | текст):\n'
     + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.who || '-', e.text].join(' | ')).join('\n')
@@ -397,7 +399,7 @@ console.assert(clean('уверены, что это лучший вариант 
 console.assert(splitSpeaker('Лусия: Ведет себя прилично.').text === 'Ведет себя прилично.', 'speaker');
 console.assert(junk('я ке хо не й') && !junk('Политики, а') && !junk('Да.') && !junk('Я понимаю, о чем вы...'), 'junk');
 console.assert(same('чем вы...', 'понимаю, о чем вы...'), 'same fragment');
-console.assert(!same('У нас выдалась...', 'Другого выбора у нас') && tail('Мы будем уже далеко.', 'Ну, мы будем...') === 'уже далеко.' && splitSpeaker('- Датч: Послушайте...').text === 'Послушайте...' && splitSpeaker('Датч:').text === '' && tail('Нужно обустроить здесь лагерь.', 'Нужно обустроить здесь') === 'лагерь.' && tail('Мисс Гримшо...', 'Мисс Гримшо...') === '', 'tail');
+console.assert(!same('У нас выдалась...', 'Другого выбора у нас') && tail('Мы будем уже далеко.', 'Ну, мы будем...') === 'уже далеко.' && splitSpeaker('- Датч: Послушайте...').text === 'Послушайте...' && splitSpeaker('Датч:').text === '' && splitSpeaker('атч: Согревайтесь...').who === 'атч' && tail('Нужно обустроить здесь лагерь.', 'Нужно обустроить здесь') === 'лагерь.' && tail('Мисс Гримшо...', 'Мисс Гримшо...') === '', 'tail');
 console.assert(same('Лежать!', '- Лежать!') && caps('ДЕНЬГИ ПРЯМО СЕЙЧАС') && !caps('Руки вверх!'), 'same dash / caps');
 console.assert(clean('т й Садитесь.') === 'Садитесь.' && clean('О И чем эти разговоры?') === 'О И чем эти разговоры?' && clean('- Садитесь.') === '- Садитесь.', 'clean lead letters');
 console.assert(clean('Я Стефани.') === 'Я Стефани.' && clean('В доме тихо.') === 'В доме тихо.', 'clean keeps real words');
