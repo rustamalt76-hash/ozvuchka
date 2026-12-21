@@ -1,7 +1,8 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AR Озвучка субтитров</title>
 <style>
@@ -146,9 +147,13 @@ function changed() {
 }
 
 // ---------- текст: чистка, сравнение ----------
-const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&]/g, '').replace(/\s+/g, ' ').trim()
-  .replace(/([.!?…,])\s+\p{Lu}$/u, '$1') // одинокая буква после конца фразы («…камеру. В») — пятно от картинки
-  .replace(/^[=\d]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
+const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&@]/g, '').replace(/\s+/g, ' ').trim()
+  .replace(/([.!?…,»])\s+\S{1,2}$/u, '$1') // 1–2 знака после конца фразы («…для вас? р», «…камеру. В») — пятно от картинки
+  .replace(/^[=\d:]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
+// «Лусия: текст» → имя отдельно, читаем только текст (имя пригодится для голосов персонажей)
+const splitSpeaker = s => { const m = s.match(/^(\p{Lu}[\p{L}-]{1,15})\s*:\s*(.+)$/u); return m ? {who: m[1], text: m[2]} : {who: '', text: s}; };
+// каша из обрывков («я ке хо не й»): в строке из 3+ слов больше половины слов короче 3 букв
+const junk = s => { const w = s.match(/\p{L}+/gu) || []; return w.length >= 3 && w.filter(x => x.length >= 3).length / w.length < .3; }; // в русском много коротких слов («я», «о», «вы»), порог низкий
 const letters = s => (s.match(/\p{L}/gu) || []).length;
 function sim(a, b) { // 1 = одинаковые строки, 0 = совсем разные (Левенштейн)
   if (a === b) return 1; if (!a || !b) return 0;
@@ -165,15 +170,19 @@ function sim(a, b) { // 1 = одинаковые строки, 0 = совсем 
 const words = s => [...new Set(s.toLowerCase().match(/\p{L}+/gu) || [])];
 function same(a, b) {
   const A = words(a), B = words(b), n = Math.min(A.length, B.length);
+  if (A.length >= 2 && A.length <= B.length && A.every(w => B.includes(w))) return true; // новый обрывок «чем вы...» целиком внутри уже прочитанного; полная фраза после обрывка — читается
   if (n < 3) return sim(a.toLowerCase(), b.toLowerCase()) > .8; // короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
   return A.filter(w => B.includes(w)).length / n >= .6;
 }
 // shortcut: если сначала прочитался кусок фразы, полная версия уже не озвучится (считается повтором); лечится «Чтений: 2» ценой задержки
 let prev = '', stable = 0, recent = [];
-function handle(t) {
-  if (letters(t) < 3) { recent = []; prev = ''; stable = 0; return; } // субтитр исчез — следующую такую же фразу можно читать снова
+function handle(raw) {
+  const t = splitSpeaker(raw).text;
+  if (letters(t) < 3 || junk(t)) { prev = ''; stable = 0; return; }
   if (same(t, prev)) stable++; else { stable = 1; prev = t; }
-  if (stable === +$('need').value && !recent.some(r => same(t, r))) { recent = [t, ...recent].slice(0, 3); say(t); }
+  const now = Date.now();
+  recent = recent.filter(r => now - r.at < 8000); // повтор той же фразы через 8+ с снова читаем (камера даёт пустые кадры, по ним не сбрасываем)
+  if (stable === +$('need').value && !recent.some(r => same(t, r.t))) { recent.unshift({t, at: now}); say(t); }
 }
 
 // ---------- голос ----------
@@ -217,7 +226,9 @@ function say(t) {
   const entry = {time: new Date().toLocaleTimeString(), ocr: lastOcr, text: t, rate: 0}, t0 = performance.now();
   said.push(entry); if (said.length > 60) said.shift();
   const u = new SpeechSynthesisUtterance(t), vo = voices.find(x => x.voiceURI === $('voice').value), g = gen;
-  if (vo) { u.voice = vo; u.lang = vo.lang; } else u.lang = 'ru-RU';
+  const wantRu = /\p{Script=Cyrillic}/u.test(t);
+  // английский голос на русском тексте читает с акцентом — тогда отдаём системному русскому голосу
+  if (vo && (!wantRu || vo.lang.toLowerCase().startsWith('ru'))) { u.voice = vo; u.lang = vo.lang; } else u.lang = wantRu ? 'ru-RU' : 'en-US';
   entry.queue = queued;
   u.rate = Math.min(2.5, +$('rate').value + +$('boost').value * queued); // чем больше фраз ждёт, тем быстрее читаем
   entry.rate = u.rate;
@@ -286,6 +297,10 @@ console.assert(clean('Я пошел туда. В') === 'Я пошел туда.'
 console.assert(clean('& Я был первым') === 'Я был первым', 'clean head');
 console.assert(clean('4 Пойдем, мальчик.') === 'Пойдем, мальчик.' && clean('= Убери его!') === 'Убери его!', 'clean lead junk');
 console.assert(clean('10 баксов на то') === '10 баксов на то', 'clean keeps numbers');
+console.assert(clean('уверены, что это лучший вариант для вас? р') === 'уверены, что это лучший вариант для вас?', 'clean tail 2');
+console.assert(splitSpeaker('Лусия: Ведет себя прилично.').text === 'Ведет себя прилично.', 'speaker');
+console.assert(junk('я ке хо не й') && !junk('Политики, а') && !junk('Да.') && !junk('Я понимаю, о чем вы...'), 'junk');
+console.assert(same('чем вы...', 'понимаю, о чем вы...'), 'same fragment');
 console.assert(clean('Я вижу. В доме') === 'Я вижу. В доме', 'clean keeps real В');
 console.assert(same('Эй, чувак! лестницу.', 'Эй, чувак! Лестница, лестницу.'), 'same partial');
 console.assert(same('тебя беседой. - Поторапливайся!', '- Да, я поддерживаю тебя беседой. - Поторапливайся!'), 'same partial 2');
