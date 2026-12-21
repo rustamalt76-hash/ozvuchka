@@ -43,7 +43,7 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 16</small>
+  <small style="margin-left:auto">версия 17</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
@@ -192,13 +192,25 @@ function same(a, b) {
 }
 // shortcut: если сначала прочитался кусок фразы, полная версия уже не озвучится (считается повтором); лечится «Чтений: 2» ценой задержки
 let prev = '', stable = 0, recent = [];
+const reads = []; // все распознавания с решением — для журнала
 function handle(raw) {
+  const verdict = decide(raw);
+  if (raw) { reads.push(new Date().toLocaleTimeString() + ' | ' + verdict + ' | ' + raw); if (reads.length > 150) reads.shift(); }
+}
+function decide(raw) {
   const t = splitSpeaker(raw).text;
-  if (letters(t) < 3 || junk(t) || caps(t)) { prev = ''; stable = 0; return; }
+  if (!raw) { prev = ''; stable = 0; return 'пусто'; }
+  if (letters(t) < 3) { prev = ''; stable = 0; return 'мало букв'; }
+  if (junk(t)) { prev = ''; stable = 0; return 'мусор'; }
+  if (caps(t)) { prev = ''; stable = 0; return 'капс'; }
   if (same(t, prev)) stable++; else { stable = 1; prev = t; }
   const now = Date.now();
   recent = recent.filter(r => now - r.at < 8000); // повтор той же фразы через 8+ с снова читаем (камера даёт пустые кадры, по ним не сбрасываем)
-  if (stable === +$('need').value && !recent.some(r => same(t, r.t))) { recent.unshift({t, at: now}); say(t); }
+  if (stable !== +$('need').value) return 'ждёт ' + stable + '/' + $('need').value;
+  const dup = recent.find(r => same(t, r.t));
+  if (dup) return 'повтор («' + dup.t.slice(0, 30) + '»)';
+  recent.unshift({t, at: now}); say(t);
+  return 'ОЗВУЧЕНО';
 }
 
 // ---------- голос ----------
@@ -224,10 +236,11 @@ function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 16\nНАСТРОЙКИ: ' + set + '\n'
+  return 'ВЕРСИЯ 17\nНАСТРОЙКИ: ' + set + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
     + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | текст):\n'
-    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.text].join(' | ')).join('\n');
+    + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.text].join(' | ')).join('\n')
+    + '\n\nВСЕ ЧТЕНИЯ (время | решение | распознанный текст):\n' + reads.join('\n');
 }
 $('report').onclick = async () => {
   const r = report();
