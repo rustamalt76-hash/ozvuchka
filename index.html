@@ -43,7 +43,7 @@
   <label><input id="interrupt" type="checkbox"> обрывать недочитанную фразу</label>
   <button id="go">▶ Старт</button>
   <button id="report">📋 Скопировать журнал</button>
-  <small style="margin-left:auto">версия 14</small>
+  <small style="margin-left:auto">версия 15</small>
 </header>
 
 <div id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
@@ -139,12 +139,24 @@ function grab() {
   return pre;
 }
 // полоса изменилась с прошлого распознавания? Висящий субтитр не перечитываем — новый ловим сразу
-let sig = null, ocrSig = null;
-function changed() {
-  if (!ocrSig || ocrSig.length !== sig.length) return true;
-  let diff = 0;
-  for (let j = 0; j < sig.length; j++) diff += sig[j] !== ocrSig[j];
-  return diff / sig.length > 0.005;
+let sig = null, ocrSig = null, pollSig = null, pendingSince = 0;
+function diff(a, b) { // доля различающихся точек двух «отпечатков»
+  if (!a || !b || a.length !== b.length) return 1;
+  let d = 0;
+  for (let j = 0; j < a.length; j++) d += a[j] !== b[j];
+  return d / a.length;
+}
+// читать ли сейчас: полоса изменилась с прошлого чтения И уже успокоилась (субтитр дорисовался).
+// Если фон за субтитром всё время шевелится — всё равно читаем через 400 мс.
+function readyToRead() {
+  const moving = diff(sig, pollSig) > 0.003;
+  pollSig = sig;
+  if (diff(sig, ocrSig) <= 0.005) { pendingSince = 0; return false; }
+  const now = performance.now();
+  if (!pendingSince) pendingSince = now;
+  if (moving && now - pendingSince < 400) return false;
+  pendingSince = 0;
+  return true;
 }
 
 // ---------- текст: чистка, сравнение ----------
@@ -154,6 +166,8 @@ const clean = s => s.replace(/[|_~^`<>{}\[\]\\©®°„“”&@]/g, '').replace(
   .replace(/^[=\d:]\s+(?=[\p{L}-])/u, ''); // shortcut: «1 Рокки», «= Убери» — пятно в начале; настоящее «5 минут» тоже потеряет цифру, редкость
 // «Лусия: текст» → имя отдельно, читаем только текст (имя пригодится для голосов персонажей)
 const splitSpeaker = s => { const m = s.match(/^(\p{Lu}[\p{L}-]{1,15})\s*:\s*(.+)$/u); return m ? {who: m[1], text: m[2]} : {who: '', text: s}; };
+// shortcut: строка целиком ЗАГЛАВНЫМИ — вывеска или надпись в игре, не субтитр; если в игре крик пишут капсом — убрать эту проверку
+const caps = s => !/\p{Ll}/u.test(s);
 // каша из обрывков («я ке хо не й»): в строке из 3+ слов больше половины слов короче 3 букв
 const junk = s => { const w = s.match(/\p{L}+/gu) || []; return w.length >= 3 && w.filter(x => x.length >= 3).length / w.length < .3; }; // в русском много коротких слов («я», «о», «вы»), порог низкий
 const letters = s => (s.match(/\p{L}/gu) || []).length;
@@ -173,14 +187,14 @@ const words = s => [...new Set(s.toLowerCase().match(/\p{L}+/gu) || [])];
 function same(a, b) {
   const A = words(a), B = words(b), n = Math.min(A.length, B.length);
   if (A.length >= 2 && A.length <= B.length && A.every(w => B.includes(w))) return true; // новый обрывок «чем вы...» целиком внутри уже прочитанного; полная фраза после обрывка — читается
-  if (n < 3) return sim(a.toLowerCase(), b.toLowerCase()) > .8; // короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
+  if (n < 3) return sim(A.join(' '), B.join(' ')) > .8; // без знаков: «- Лежать!» = «Лежать!» // короткие «Давай, давай» / «Давай! Вперёд» — только почти полное совпадение
   return A.filter(w => B.includes(w)).length / n >= .6;
 }
 // shortcut: если сначала прочитался кусок фразы, полная версия уже не озвучится (считается повтором); лечится «Чтений: 2» ценой задержки
 let prev = '', stable = 0, recent = [];
 function handle(raw) {
   const t = splitSpeaker(raw).text;
-  if (letters(t) < 3 || junk(t)) { prev = ''; stable = 0; return; }
+  if (letters(t) < 3 || junk(t) || caps(t)) { prev = ''; stable = 0; return; }
   if (same(t, prev)) stable++; else { stable = 1; prev = t; }
   const now = Date.now();
   recent = recent.filter(r => now - r.at < 8000); // повтор той же фразы через 8+ с снова читаем (камера даёт пустые кадры, по ним не сбрасываем)
@@ -210,7 +224,7 @@ function report() {
   const s = [...ocrTimes].sort((a, b) => a - b), avg = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
   const set = ['src', 'lang', 'rate', 'boost', 'maxq', 'th', 'conf', 'gap', 'need'].map(k => k + '=' + $(k).value).join(' ')
     + ' interrupt=' + $('interrupt').checked + ' white=' + $('white').checked + ' voice=' + ($('voice').selectedOptions[0]?.text || '-');
-  return 'ВЕРСИЯ 14\nНАСТРОЙКИ: ' + set + '\n'
+  return 'ВЕРСИЯ 15\nНАСТРОЙКИ: ' + set + '\n'
     + 'ЧТЕНИЕ (мс), последние ' + s.length + ': мин ' + (s[0] || 0) + ', среднее ' + avg + ', макс ' + (s[s.length - 1] || 0) + '\n'
     + 'ФРАЗЫ (время | чтение мс | в очереди | ждала голоса мс | скорость | текст):\n'
     + said.map(e => [e.time, e.ocr, e.queue, e.wait ?? (e.skipped ? 'пропущена' : 'не начата'), e.rate.toFixed(1), e.text].join(' | ')).join('\n');
@@ -246,7 +260,7 @@ $('lang').onchange = async () => { if (worker) { await worker.terminate(); worke
 async function loop() {
   while (running) {
     const c = grab();
-    if (c && changed()) {
+    if (c && readyToRead()) {
       ocrSig = sig;
       const t0 = performance.now();
       const {data} = await worker.recognize(c), min = +$('conf').value;
@@ -271,7 +285,7 @@ $('go').onclick = async () => {
     }
     catch (e) { return status('Не удалось загрузить распознавание (нужен интернет): ' + e.message); }
   }
-  running = true; prev = ''; stable = 0; recent = []; ocrSig = null;
+  running = true; prev = ''; stable = 0; recent = []; ocrSig = null; pollSig = null; pendingSince = 0;
   $('go').textContent = '⏸ Пауза'; status('Читаю субтитры…');
   loop().catch(e => { running = false; $('go').textContent = '▶ Старт'; status('Ошибка: ' + e.message); });
 };
@@ -303,6 +317,7 @@ console.assert(clean('уверены, что это лучший вариант 
 console.assert(splitSpeaker('Лусия: Ведет себя прилично.').text === 'Ведет себя прилично.', 'speaker');
 console.assert(junk('я ке хо не й') && !junk('Политики, а') && !junk('Да.') && !junk('Я понимаю, о чем вы...'), 'junk');
 console.assert(same('чем вы...', 'понимаю, о чем вы...'), 'same fragment');
+console.assert(same('Лежать!', '- Лежать!') && caps('ДЕНЬГИ ПРЯМО СЕЙЧАС') && !caps('Руки вверх!'), 'same dash / caps');
 console.assert(clean('т й Садитесь.') === 'Садитесь.' && clean('О И чем эти разговоры?') === 'О И чем эти разговоры?' && clean('- Садитесь.') === '- Садитесь.', 'clean lead letters');
 console.assert(clean('Я Стефани.') === 'Я Стефани.' && clean('В доме тихо.') === 'В доме тихо.', 'clean keeps real words');
 console.assert(clean('Я вижу. В доме') === 'Я вижу. В доме', 'clean keeps real В');
